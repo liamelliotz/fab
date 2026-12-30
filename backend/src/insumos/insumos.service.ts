@@ -6,11 +6,18 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { montarPagina, type RespostaPaginada } from '../common/dto/index.js';
-import { MotivoMovimentacao, TipoMovimentacao } from '../common/enums/index.js';
-import { ehDataIso } from '../common/utils/data.util.js';
+import {
+  MotivoMovimentacao,
+  MOTIVOS_POR_TIPO,
+  StatusUsuario,
+  TipoMovimentacao,
+} from '../common/enums/index.js';
+import { ehDataIso, hojeIso } from '../common/utils/data.util.js';
+import { UsuariosService } from '../usuarios/usuarios.service.js';
 import type { AtualizarInsumoDto } from './dto/atualizar-insumo.dto.js';
 import type { CriarInsumoDto } from './dto/criar-insumo.dto.js';
 import type { FiltroInsumoDto } from './dto/filtro-insumo.dto.js';
+import type { RegistrarMovimentacaoDto } from './dto/registrar-movimentacao.dto.js';
 import type { Insumo } from './entities/insumo.entity.js';
 import {
   estaComEstoqueBaixo,
@@ -27,9 +34,28 @@ export function arredondarQuantidade(valor: number): number {
   return Math.round(valor * 1000) / 1000;
 }
 
+/** Resposta do POST /insumos/:id/movimentacoes (contrato, seção 3.4). */
+export interface MovimentacaoRegistrada {
+  movimentacao: {
+    id: string;
+    insumo: Pick<Insumo, 'id' | 'nome' | 'unidadeMedida'>;
+    tipo: TipoMovimentacao;
+    quantidade: number;
+    saldoApos: number;
+    motivo: MotivoMovimentacao;
+    observacao?: string;
+    responsavel: { id: string; nome: string };
+    destinatario?: { id: string; nome: string };
+    validadeLote?: string;
+    ocorridaEm: string;
+  };
+  insumo: InsumoResposta;
+  alertaEstoqueBaixo: boolean;
+}
+
 /**
- * Regras de insumos. D1 (este arquivo): cadastro, consulta, edição e ativação.
- * Movimentação, "a repor", histórico e relatório de consumo entram nos cards D2 a D5.
+ * Regras de insumos. D1: cadastro, consulta, edição e ativação. D2: movimentação.
+ * "A repor", histórico e relatório de consumo entram nos cards D3 a D5.
  *
  * Regra de ouro: o saldo (`quantidadeAtual`) só muda por MOVIMENTAÇÃO. Nenhum método daqui
  * grava saldo direto, nem na criação.
@@ -48,6 +74,8 @@ export class InsumosService {
     private readonly insumosRepository: InsumosRepository,
     @Inject(MovimentacoesRepository)
     private readonly movimentacoesRepository: MovimentacoesRepository,
+    @Inject(UsuariosService)
+    private readonly usuariosService: UsuariosService,
   ) {}
 
   /**
@@ -218,6 +246,135 @@ export class InsumosService {
         throw new NotFoundException('Insumo não encontrado.');
       }
       return paraResposta(atualizado);
+    });
+  }
+
+  /**
+   * Registra uma entrada ou saída e atualiza o saldo. Entra na mesma fila das outras
+   * escritas, então duas saídas ao mesmo tempo não conseguem deixar o saldo negativo.
+   * Erros: 400 (dado inválido), 404 (insumo ou destinatário), 409 (inativo ou sem saldo).
+   *
+   * @param responsavelId admin logado (vem do token, nunca do corpo).
+   */
+  async movimentar(
+    id: string,
+    dto: RegistrarMovimentacaoDto,
+    responsavelId: string,
+  ): Promise<MovimentacaoRegistrada> {
+    const saida = dto.tipo === TipoMovimentacao.Saida;
+    const quantidade = arredondarQuantidade(dto.quantidade);
+    if (!(quantidade > 0)) {
+      throw new BadRequestException('quantidade deve ser maior que zero.');
+    }
+    if (!MOTIVOS_POR_TIPO[dto.tipo].includes(dto.motivo)) {
+      throw new BadRequestException(
+        'motivo não combina com o tipo da movimentação.',
+      );
+    }
+    if (!saida && dto.destinatarioId) {
+      throw new BadRequestException('destinatarioId só é aceito em saída.');
+    }
+    if (saida && dto.validadeLote) {
+      throw new BadRequestException('validadeLote só é aceita em entrada.');
+    }
+    const hoje = hojeIso();
+    if (dto.validadeLote) {
+      if (!ehDataIso(dto.validadeLote)) {
+        throw new BadRequestException('validadeLote não é uma data válida.');
+      }
+      if (dto.validadeLote < hoje) {
+        throw new BadRequestException('O lote informado já está vencido.');
+      }
+    }
+
+    return this.serializar(async () => {
+      const agora = new Date();
+      const ocorridaEm = dto.ocorridaEm ? new Date(dto.ocorridaEm) : agora;
+      if (!(ocorridaEm.getTime() <= agora.getTime())) {
+        throw new BadRequestException('ocorridaEm não pode ser no futuro.');
+      }
+
+      const insumo = await this.obterOuFalhar(id);
+      if (!insumo.ativo) {
+        throw new ConflictException('Insumo inativo não pode ser movimentado.');
+      }
+
+      const destinatario = dto.destinatarioId
+        ? await this.usuariosService.obterPorId(dto.destinatarioId)
+        : undefined;
+      if (destinatario && destinatario.status !== StatusUsuario.Ativo) {
+        throw new BadRequestException('O destinatário precisa estar ativo.');
+      }
+      const responsavel = await this.usuariosService.obterPorId(responsavelId);
+
+      if (saida && quantidade > insumo.quantidadeAtual) {
+        throw new ConflictException(
+          `Saldo insuficiente: há ${insumo.quantidadeAtual} ${insumo.unidadeMedida} de ${insumo.nome}.`,
+        );
+      }
+      const saldoApos = arredondarQuantidade(
+        insumo.quantidadeAtual + (saida ? -quantidade : quantidade),
+      );
+
+      // Menor validade ainda não vencida entre os lotes de entrada (contrato, regra 24).
+      let validade = insumo.validade;
+      if (dto.validadeLote) {
+        const historico = await this.movimentacoesRepository.listarDoInsumo(id);
+        validade = [
+          insumo.validade,
+          ...historico.map((m) => m.validadeLote),
+          dto.validadeLote,
+        ]
+          .filter((data): data is string => !!data && data >= hoje)
+          .sort()[0];
+      }
+
+      const criada = await this.movimentacoesRepository.criar({
+        insumoId: id,
+        tipo: dto.tipo,
+        quantidade,
+        saldoApos,
+        motivo: dto.motivo,
+        ...(dto.observacao ? { observacao: dto.observacao } : {}),
+        responsavelId,
+        ...(destinatario ? { destinatarioId: destinatario.id } : {}),
+        ...(dto.validadeLote ? { validadeLote: dto.validadeLote } : {}),
+        ocorridaEm: ocorridaEm.toISOString(),
+        criadoEm: agora.toISOString(),
+      });
+      const atualizado = await this.insumosRepository.atualizar(id, {
+        quantidadeAtual: saldoApos,
+        validade,
+        atualizadoEm: agora.toISOString(),
+      });
+      if (!atualizado) {
+        throw new NotFoundException('Insumo não encontrado.');
+      }
+      const resposta = paraResposta(atualizado);
+
+      return {
+        movimentacao: {
+          id: criada.id,
+          insumo: {
+            id,
+            nome: insumo.nome,
+            unidadeMedida: insumo.unidadeMedida,
+          },
+          tipo: criada.tipo,
+          quantidade,
+          saldoApos,
+          motivo: criada.motivo,
+          ...(criada.observacao ? { observacao: criada.observacao } : {}),
+          responsavel: { id: responsavel.id, nome: responsavel.nome },
+          ...(destinatario
+            ? { destinatario: { id: destinatario.id, nome: destinatario.nome } }
+            : {}),
+          ...(criada.validadeLote ? { validadeLote: criada.validadeLote } : {}),
+          ocorridaEm: criada.ocorridaEm,
+        },
+        insumo: resposta,
+        alertaEstoqueBaixo: saida && resposta.estoqueBaixo,
+      };
     });
   }
 

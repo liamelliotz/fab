@@ -16,6 +16,7 @@ import type { CriarInsumoDto } from './dto/criar-insumo.dto.js';
 import { FiltroInsumoDto } from './dto/filtro-insumo.dto.js';
 import { InsumosRepository } from './insumos.repository.js';
 import { InsumosService } from './insumos.service.js';
+import type { UsuariosService } from '../usuarios/usuarios.service.js';
 import { MovimentacoesRepository } from './movimentacoes.repository.js';
 
 const ADMIN = USUARIO_IDS.admin;
@@ -46,7 +47,10 @@ describe('InsumosService (cadastro, D1)', () => {
     movimentacoes = new MovimentacoesRepository();
     await insumos.onModuleInit();
     await movimentacoes.onModuleInit();
-    service = new InsumosService(insumos, movimentacoes);
+    const usuarios = {
+      obterPorId: async (id: string) => ({ id, nome: id, status: 'ativo' }),
+    } as unknown as UsuariosService;
+    service = new InsumosService(insumos, movimentacoes, usuarios);
   });
 
   describe('listar', () => {
@@ -330,6 +334,105 @@ describe('InsumosService (cadastro, D1)', () => {
       await expect(
         service.alterarAtivo('nao-existe', false),
       ).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+
+  describe('movimentar (D2)', () => {
+    const FILAMENTO = INSUMO_IDS.filamentoPla; // saldo 2
+    const saida = (quantidade: number) => ({
+      tipo: TipoMovimentacao.Saida,
+      motivo: MotivoMovimentacao.UsoEmAula,
+      quantidade,
+    });
+    const entrada = (quantidade: number) => ({
+      tipo: TipoMovimentacao.Entrada,
+      motivo: MotivoMovimentacao.Compra,
+      quantidade,
+    });
+
+    it('saída igual ao saldo zera e alerta', async () => {
+      const r = await service.movimentar(FILAMENTO, saida(2), ADMIN);
+      expect(r.insumo.quantidadeAtual).toBe(0);
+      expect(r.alertaEstoqueBaixo).toBe(true);
+    });
+
+    it('saída maior que o saldo é recusada e nada é gravado', async () => {
+      const antes = await movimentacoes.contar();
+      await expect(
+        service.movimentar(FILAMENTO, saida(3), ADMIN),
+      ).rejects.toThrow(ConflictException);
+      expect((await service.obterPorId(FILAMENTO)).quantidadeAtual).toBe(2);
+      expect(await movimentacoes.contar()).toBe(antes);
+    });
+
+    it('duas saídas ao mesmo tempo não deixam o saldo negativo', async () => {
+      const resultados = await Promise.allSettled([
+        service.movimentar(FILAMENTO, saida(2), ADMIN),
+        service.movimentar(FILAMENTO, saida(2), ADMIN),
+      ]);
+      expect(resultados.map((r) => r.status)).toEqual([
+        'fulfilled',
+        'rejected',
+      ]);
+    });
+
+    it('decimais: 0,1 + 0,2 = 0,3', async () => {
+      const { id } = await service.criar(novo(), ADMIN);
+      await service.movimentar(id, entrada(0.1), ADMIN);
+      const r = await service.movimentar(id, entrada(0.2), ADMIN);
+      expect(r.insumo.quantidadeAtual).toBe(0.3);
+    });
+
+    it('motivo errado dá 400', async () => {
+      await expect(
+        service.movimentar(
+          FILAMENTO,
+          { ...saida(1), motivo: MotivoMovimentacao.Compra },
+          ADMIN,
+        ),
+      ).rejects.toThrow(BadRequestException);
+    });
+
+    it('após 50 movimentações o saldo é entradas menos saídas', async () => {
+      const { id } = await service.criar(novo(), ADMIN);
+      for (let i = 0; i < 50; i++) {
+        await service.movimentar(
+          id,
+          i % 2 === 0 ? entrada(0.7) : saida(0.3),
+          ADMIN,
+        );
+      }
+      const soma = (await movimentacoes.listarDoInsumo(id)).reduce(
+        (total, m) =>
+          total +
+          (m.tipo === TipoMovimentacao.Entrada ? m.quantidade : -m.quantidade),
+        0,
+      );
+      const { quantidadeAtual } = await service.obterPorId(id);
+      expect(quantidadeAtual).toBe(10);
+      expect(Math.round(soma * 1000) / 1000).toBe(quantidadeAtual);
+    });
+
+    it('fica a validade mais próxima entre os lotes', async () => {
+      const { id } = await service.criar(novo(), ADMIN);
+      await service.movimentar(
+        id,
+        { ...entrada(1), validadeLote: '2099-06-30' },
+        ADMIN,
+      );
+      const r = await service.movimentar(
+        id,
+        { ...entrada(1), validadeLote: '2099-12-31' },
+        ADMIN,
+      );
+      expect(r.insumo.validade).toBe('2099-06-30');
+    });
+
+    it('insumo inativo dá 409', async () => {
+      await service.alterarAtivo(FILAMENTO, false);
+      await expect(
+        service.movimentar(FILAMENTO, entrada(1), ADMIN),
+      ).rejects.toThrow(ConflictException);
     });
   });
 });

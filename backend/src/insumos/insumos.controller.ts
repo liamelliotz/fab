@@ -21,8 +21,12 @@ import { AlterarAtivoInsumoDto } from './dto/alterar-ativo-insumo.dto.js';
 import { AtualizarInsumoDto } from './dto/atualizar-insumo.dto.js';
 import { CriarInsumoDto } from './dto/criar-insumo.dto.js';
 import { FiltroInsumoDto } from './dto/filtro-insumo.dto.js';
+import { RegistrarMovimentacaoDto } from './dto/registrar-movimentacao.dto.js';
 import type { InsumoResposta } from './insumo.resposta.js';
-import { InsumosService } from './insumos.service.js';
+import {
+  InsumosService,
+  type MovimentacaoRegistrada,
+} from './insumos.service.js';
 
 /**
  * Rotas de /insumos (cards D1 a D5). TODAS exigem perfil admin: o @Roles no controller vale
@@ -71,6 +75,18 @@ export class InsumosController {
     @UsuarioAtual() usuario: UsuarioAutenticado,
   ): Promise<InsumoResposta> {
     return this.insumosService.criar(dto, usuario.sub);
+  }
+
+  @Post(':id/movimentacoes')
+  @MensagemResposta('Movimentação registrada.')
+  @ApiErros(400, 401, 403, 404, 409)
+  @ApiOperation({ summary: 'Registra entrada ou saída de um insumo (admin).' })
+  movimentar(
+    @Param('id') id: string,
+    @Body() dto: RegistrarMovimentacaoDto,
+    @UsuarioAtual() usuario: UsuarioAutenticado,
+  ): Promise<MovimentacaoRegistrada> {
+    return this.insumosService.movimentar(id, dto, usuario.sub);
   }
 
   /** `PATCH /insumos/:id/ativo` tem 2 segmentos a mais, então não conflita com `PATCH :id`. */
