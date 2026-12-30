@@ -501,4 +501,49 @@ describe('API (e2e): cadastro de insumos', () => {
       });
     });
   });
+
+  describe('POST /api/insumos/:id/movimentacoes (D2)', () => {
+    const movimentar = (corpo: object, token: string = tokenAdmin) =>
+      chamar('post', `/api/insumos/${FILAMENTO}/movimentacoes`, token, corpo);
+    const saida = { tipo: 'saida', motivo: 'uso_em_aula', quantidade: 2 };
+
+    it('201: responsável vem do token, não do corpo', async () => {
+      const r = await movimentar({
+        ...saida,
+        destinatarioId: 'usr-ana',
+        responsavelId: 'usr-joao',
+      });
+      expect(r.status).toBe(201);
+      expect(r.body.dados.movimentacao.responsavel.id).toBe('usr-admin');
+      expect(r.body.dados.movimentacao.destinatario.id).toBe('usr-ana');
+      expect(r.body.dados.insumo.quantidadeAtual).toBe(0);
+      expect(r.body.dados.alertaEstoqueBaixo).toBe(true);
+    });
+
+    it('409: saldo insuficiente, com a mensagem do contrato', async () => {
+      const r = await movimentar({ ...saida, quantidade: 3 });
+      expect(r.status).toBe(409);
+      expect(r.body.mensagem).toBe(
+        'Saldo insuficiente: há 2 rolo de Filamento PLA 1 kg (branco).',
+      );
+    });
+
+    it.each([
+      ['quantidade zero', { quantidade: 0 }],
+      ['4 casas decimais', { quantidade: 0.0001 }],
+      ['ocorridaEm no futuro', { ocorridaEm: '2099-01-01T00:00:00.000Z' }],
+      ['validadeLote em saída', { validadeLote: '2099-01-01' }],
+    ])('400: %s', async (_nome, extra) => {
+      expect((await movimentar({ ...saida, ...extra })).status).toBe(400);
+    });
+
+    it('404: destinatário que não existe', async () => {
+      const r = await movimentar({ ...saida, destinatarioId: 'nao-existe' });
+      expect(r.status).toBe(404);
+    });
+
+    it('403 para professor', async () => {
+      expect((await movimentar(saida, tokenProfessor)).status).toBe(403);
+    });
+  });
 });
